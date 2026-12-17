@@ -147,6 +147,8 @@ export function SortableList<T>({
           parent.insertBefore(evt.item, refNode);
         }
 
+        if (evt.from != null && evt.from !== el) return;
+        if (evt.to != null && evt.to !== el) return;
         if (aborted || (!forceFallback && dropDisposition !== 'internal')) return;
         if (oldIndex == null || newIndex == null || oldIndex === newIndex) return;
 

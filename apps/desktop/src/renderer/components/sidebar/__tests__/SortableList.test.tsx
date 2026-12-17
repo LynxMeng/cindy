@@ -39,6 +39,7 @@ import { SortableList } from '../SortableList';
 type SortableEvent = {
   item: HTMLElement;
   from: HTMLElement;
+  to?: HTMLElement;
   oldIndex: number;
   newIndex: number;
 };
@@ -184,5 +185,68 @@ describe('SortableList native drop disposition', () => {
       newIndex: 0,
       newOrderIds: ['c', 'a', 'b'],
     });
+  });
+
+  it('restores DOM and ignores reorder when dropped into another SortableList', () => {
+    const onPinnedReorder = vi.fn();
+    const onUnpinnedReorder = vi.fn();
+    const { container } = render(
+      <>
+        <SortableList
+          items={['a', 'b']}
+          getId={(id) => id}
+          onReorder={onPinnedReorder}
+          renderItem={(id) => <span>{id}</span>}
+        />
+        <SortableList
+          items={['c', 'd']}
+          getId={(id) => id}
+          onReorder={onUnpinnedReorder}
+          renderItem={(id) => <span>{id}</span>}
+        />
+      </>,
+    );
+    const [pinnedList, unpinnedList] = Array.from(container.children) as HTMLElement[];
+    const pinnedInstance = sortableMock.MockSortable.instances[0];
+    const onStart = callback<() => void>(pinnedInstance.options, 'onStart');
+    const onEnd = callback<(event: SortableEvent) => void>(pinnedInstance.options, 'onEnd');
+    const moved = pinnedList.children[0] as HTMLElement;
+
+    sortableMock.MockSortable.active = pinnedInstance;
+    onStart();
+    unpinnedList.insertBefore(moved, unpinnedList.children[1] ?? null);
+
+    onEnd({ item: moved, from: pinnedList, to: unpinnedList, oldIndex: 0, newIndex: 1 });
+
+    expect(rowIds(pinnedList)).toEqual(['a', 'b']);
+    expect(rowIds(unpinnedList)).toEqual(['c', 'd']);
+    expect(onPinnedReorder).not.toHaveBeenCalled();
+    expect(onUnpinnedReorder).not.toHaveBeenCalled();
+  });
+
+  it('still reorders within the same SortableList', () => {
+    const onReorder = vi.fn();
+    const { container } = render(
+      <SortableList
+        items={['a', 'b']}
+        getId={(id) => id}
+        onReorder={onReorder}
+        renderItem={(id) => <span>{id}</span>}
+      />,
+    );
+    const list = container.firstElementChild as HTMLElement;
+    const instance = sortableMock.MockSortable.instances[0];
+    const onStart = callback<() => void>(instance.options, 'onStart');
+    const onEnd = callback<(event: SortableEvent) => void>(instance.options, 'onEnd');
+    const moved = list.children[0] as HTMLElement;
+
+    sortableMock.MockSortable.active = instance;
+    onStart();
+    list.append(moved);
+
+    onEnd({ item: moved, from: list, to: list, oldIndex: 0, newIndex: 1 });
+
+    expect(rowIds(list)).toEqual(['a', 'b']);
+    expect(onReorder).toHaveBeenCalledWith(['b', 'a']);
   });
 });
