@@ -62,9 +62,13 @@ export interface GroupReplyFollowStart {
   seq: string;
 }
 
-export interface GroupReplyFollowPort {
-  refusal(sessionId: string): Promise<string | null>;
+export interface GroupReplyFollowReservation {
   start(input: GroupReplyFollowStart): { until: string; maxDeliveries: number };
+  release(): void;
+}
+
+export interface GroupReplyFollowPort {
+  reserve(sessionId: string): Promise<GroupReplyFollowReservation | string>;
 }
 
 export interface GroupReplyFollowsDeps {
@@ -200,6 +204,8 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
   const live = (record: GroupReplyFollowRecord) =>
     record.expiresAt > now() && record.deliveries < GROUP_REPLY_FOLLOW_MAX_DELIVERIES;
 
+  const reservations = new Set<symbol>();
+
   function readAll(): GroupReplyFollowRecord[] {
     return deps.load().filter(live);
   }
@@ -208,7 +214,29 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
     if (!deps.current()) throw new Error('STALE_GROUP_REPLY_FOLLOW');
     const records = new Map(readAll().map(record => [keyOf(record), record]));
     change(records);
-    deps.save([...records.values()].filter(live).slice(-GROUP_REPLY_FOLLOW_MAX_RECORDS));
+    deps.save([...records.values()].filter(live));
+  }
+
+  function follow(input: GroupReplyFollowStart) {
+    const key = keyOf(input);
+    const createdAt = now();
+    let expiresAt = createdAt + GROUP_REPLY_FOLLOW_MS;
+    write(records => {
+      const existing = records.get(key);
+      if (existing) {
+        if (existing.sessionId !== input.sessionId) throw new Error('GROUP_REPLY_FOLLOW_ALREADY_REGISTERED');
+        expiresAt = existing.expiresAt;
+        return;
+      }
+      if (records.size + reservations.size >= GROUP_REPLY_FOLLOW_MAX_RECORDS) {
+        throw new Error('GROUP_REPLY_FOLLOW_LIMIT_REACHED');
+      }
+      records.set(key, {
+        ...input, threadSeq: input.seq, mainSeq: input.seq, createdAt, expiresAt, deliveries: 0,
+      });
+    });
+    schedule(key);
+    return { until: new Date(expiresAt).toISOString(), maxDeliveries: GROUP_REPLY_FOLLOW_MAX_DELIVERIES };
   }
 
   function patch(key: string, change: (record: GroupReplyFollowRecord) => GroupReplyFollowRecord | null) {
@@ -326,22 +354,21 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
   }
 
   return {
-    follow(input: GroupReplyFollowStart): { until: string; maxDeliveries: number } {
-      const createdAt = now();
-      const record: GroupReplyFollowRecord = {
-        ...input,
-        threadSeq: input.seq,
-        mainSeq: input.seq,
-        createdAt,
-        expiresAt: createdAt + GROUP_REPLY_FOLLOW_MS,
-        deliveries: 0,
+    follow,
+    reserve(): GroupReplyFollowReservation | string {
+      if (!deps.current()) return '跟进群回复暂不可用。';
+      if (readAll().length + reservations.size >= GROUP_REPLY_FOLLOW_MAX_RECORDS) {
+        return `当前账号同时跟进的群消息已达上限（${GROUP_REPLY_FOLLOW_MAX_RECORDS} 条），请稍后再试。`;
+      }
+      const token = Symbol();
+      reservations.add(token);
+      return {
+        start(input) {
+          if (!reservations.delete(token)) throw new Error('STALE_GROUP_REPLY_FOLLOW');
+          return follow(input);
+        },
+        release() { reservations.delete(token); },
       };
-      write(records => {
-        records.delete(keyOf(record));
-        records.set(keyOf(record), record);
-      });
-      schedule(keyOf(record));
-      return { until: new Date(record.expiresAt).toISOString(), maxDeliveries: GROUP_REPLY_FOLLOW_MAX_DELIVERIES };
     },
 
     notifyGroup(groupId: string, messages?: ReadonlyArray<GroupMessageHint>) {
@@ -373,6 +400,7 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
     dispose() {
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      reservations.clear();
     },
   };
 }

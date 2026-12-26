@@ -4,6 +4,7 @@ import {
   createGroupReplyFollows,
   GROUP_REPLY_FOLLOW_CLIENT_ID_PREFIX,
   GROUP_REPLY_FOLLOW_MAX_DELIVERIES,
+  GROUP_REPLY_FOLLOW_MAX_RECORDS,
   GROUP_REPLY_FOLLOW_MS,
   type GroupReplyFollowDelivery,
   type GroupReplyFollowDeliveryResult,
@@ -379,6 +380,64 @@ describe('group reply follow-ups', () => {
     h.follows.notifyGroup(GROUP);
     await h.follows.flush();
     expect(h.deliveries.map(d => d.messageId)).toEqual(['answer', 'answer', 'later']);
+  });
+
+  it('rejects a new question at capacity without evicting the oldest pending delivery', async () => {
+    const h = harness({ deliver: () => 'retry' });
+    h.start();
+    h.groupMessages.push(message('answer', 11));
+    await h.follows.flush();
+    const first = structuredClone(h.records()[0]!);
+    const follow = (index: number) => h.follows.follow({
+      groupId: GROUP, groupName: 'xd-payroll', sessionId: `task-${index}`,
+      questionMessageId: `question-${index}`, askerActorId: ASKER, seq: '10',
+    });
+    for (let index = 2; index <= GROUP_REPLY_FOLLOW_MAX_RECORDS; index++) follow(index);
+    expect(() => follow(GROUP_REPLY_FOLLOW_MAX_RECORDS + 1)).toThrow('GROUP_REPLY_FOLLOW_LIMIT_REACHED');
+    expect(h.records()).toHaveLength(GROUP_REPLY_FOLLOW_MAX_RECORDS);
+    expect(h.records()[0]).toEqual(first);
+    h.follows.dispose();
+
+    const restored = harness({ records: h.records() });
+    restored.follows.notifyGroup(GROUP, [{ threadRootId: QUESTION, quotedMessageId: null }]);
+    await restored.follows.flush();
+    expect(restored.deliveries.map(d => d.clientId)).toEqual([first.pending!.clientId]);
+  });
+
+  it('does not reset a pending follow or transfer it to another session on a repeated receipt', async () => {
+    const h = harness({ deliver: () => 'retry' });
+    const started = h.start();
+    h.groupMessages.push(message('answer', 11));
+    await h.follows.flush();
+    const first = structuredClone(h.records()[0]!);
+    h.advance(1_000);
+    expect(h.start()).toEqual(started);
+    expect(() => h.follows.follow({ ...first, sessionId: 'other', seq: '11' })).toThrow('GROUP_REPLY_FOLLOW_ALREADY_REGISTERED');
+    expect(h.records()).toEqual([first]);
+    h.follows.dispose();
+  });
+
+  it('reuses expired and exhausted slots and invalidates reservations on disposal', () => {
+    const seed = harness();
+    seed.start();
+    seed.follows.dispose();
+    const records = Array.from({ length: GROUP_REPLY_FOLLOW_MAX_RECORDS }, (_, i) => ({
+      ...seed.records()[0]!, questionMessageId: `old-${i}`,
+    }));
+    records[0]!.expiresAt = 1;
+    records[1]!.deliveries = GROUP_REPLY_FOLLOW_MAX_DELIVERIES;
+    const h = harness({ records });
+    const first = h.follows.reserve();
+    const second = h.follows.reserve();
+    if (typeof first === 'string' || typeof second === 'string') throw new Error('Expected two free slots');
+    expect(h.follows.reserve()).toEqual(expect.any(String));
+    first.release();
+    first.release();
+    h.start();
+    expect(h.records()).toHaveLength(GROUP_REPLY_FOLLOW_MAX_RECORDS - 1);
+    expect(h.follows.reserve()).toEqual(expect.any(String));
+    h.follows.dispose();
+    expect(() => second.start({ ...records[0]!, seq: '10' })).toThrow('STALE_GROUP_REPLY_FOLLOW');
   });
 
   it('drops the follow-up when the asking task is gone', async () => {

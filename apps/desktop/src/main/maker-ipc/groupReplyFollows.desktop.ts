@@ -8,7 +8,6 @@ import { createOverrideSettingsFile } from '../maker-host/override-settings-file
 import type { GroupChatAgentService } from './chatServerAgentTools.js';
 import {
   createGroupReplyFollows,
-  GROUP_REPLY_FOLLOW_MAX_RECORDS,
   type GroupReplyFollowDelivery,
   type GroupReplyFollowDeliveryResult,
   type GroupMessageHint,
@@ -52,7 +51,7 @@ function createStore() {
     normalize(raw) {
       const records = (raw as { records?: unknown }).records;
       if (!Array.isArray(records)) throw new Error('Invalid group reply follow-ups');
-      return { records: records.filter(isRecord).slice(-GROUP_REPLY_FOLLOW_MAX_RECORDS) };
+      return { records: records.filter(isRecord) };
     },
   });
 }
@@ -95,8 +94,9 @@ export function disposeGroupReplyFollows(): void {
 }
 
 export const groupReplyFollowPort: GroupReplyFollowPort = {
-  async refusal(sessionId) {
-    if (!follows()) return '跟进群回复暂不可用。';
+  async reserve(sessionId) {
+    const current = follows();
+    if (!current) return '跟进群回复暂不可用。';
     const db = tryGetDbClient();
     if (!db) return '跟进群回复暂不可用。';
     const [row] = await db.drizzle
@@ -108,11 +108,8 @@ export const groupReplyFollowPort: GroupReplyFollowPort = {
       .from(botSessionLinks)
       .where(and(eq(botSessionLinks.sessionId, sessionId), eq(botSessionLinks.role, 'group'), isNull(botSessionLinks.archivedAt)))
       .limit(1);
-    return lane ? '群内会话已经在群里，回复会直接到达，无需跟进。' : null;
-  },
-  start(input) {
-    const current = follows();
-    if (!current) throw new Error('GROUP_REPLY_FOLLOW_UNAVAILABLE');
-    return current.follow(input);
+    if (lane) return '群内会话已经在群里，回复会直接到达，无需跟进。';
+    if (active?.follows !== current) return '跟进群回复暂不可用。';
+    return current.reserve();
   },
 };
