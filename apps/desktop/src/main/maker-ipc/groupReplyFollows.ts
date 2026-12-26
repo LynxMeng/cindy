@@ -7,6 +7,7 @@ export const GROUP_REPLY_FOLLOW_MAX_DELIVERIES = 5;
 export const GROUP_REPLY_FOLLOW_MAX_RECORDS = 200;
 
 const SIGNAL_DEBOUNCE_MS = 1_500;
+const SIGNAL_MAX_WAIT_MS = 15_000;
 const PAGE_LIMIT = 100;
 const MAX_PAGES = 5;
 const REPLY_CHARS = 4_000;
@@ -194,7 +195,8 @@ function groupReplyFollowClientId(record: GroupReplyFollowRecord, messageIds: re
 
 export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
   const now = () => deps.now?.() ?? Date.now();
-  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const timers = new Map<string, { timer: ReturnType<typeof setTimeout>; deadline: number }>();
+  const queued = new Map<string, { signalledAgain: boolean }>();
   let chain: Promise<void> = Promise.resolve();
 
   const live = (record: GroupReplyFollowRecord) =>
@@ -273,11 +275,12 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
     });
   }
 
-  async function scan(key: string) {
+  async function scan(key: string, signalledAgain: boolean) {
     if (!deps.current()) return;
     const record = readAll().find(candidate => keyOf(candidate) === key);
     if (!record) return;
     if (record.pending) {
+      if (signalledAgain) schedule(key);
       await deliverPending(key, record, record.pending);
       return;
     }
@@ -310,19 +313,31 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
   }
 
   function enqueueScan(key: string) {
-    chain = chain.then(() => scan(key)).catch(error => {
+    const request = { signalledAgain: false };
+    queued.set(key, request);
+    chain = chain.then(() => {
+      if (queued.delete(key)) return scan(key, request.signalledAgain);
+    }).catch(error => {
       deps.log?.warn('Group reply follow-up scan failed', { error: error instanceof Error ? error.message : String(error) });
     });
-    return chain;
   }
 
-  function schedule(key: string, delayMs = SIGNAL_DEBOUNCE_MS) {
+  function schedule(key: string) {
+    const waiting = queued.get(key);
+    if (waiting) {
+      waiting.signalledAgain = true;
+      return;
+    }
     const existing = timers.get(key);
-    if (existing) clearTimeout(existing);
-    timers.set(key, setTimeout(() => {
+    const at = now();
+    const deadline = existing?.deadline ?? at + SIGNAL_MAX_WAIT_MS;
+    if (existing && at >= deadline) return;
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
       timers.delete(key);
-      void enqueueScan(key);
-    }, delayMs));
+      enqueueScan(key);
+    }, Math.min(SIGNAL_DEBOUNCE_MS, deadline - at));
+    timers.set(key, { timer, deadline });
   }
 
   return {
@@ -362,17 +377,18 @@ export function createGroupReplyFollows(deps: GroupReplyFollowsDeps) {
     },
 
     flush(): Promise<void> {
-      for (const [key, timer] of timers) {
+      for (const [key, { timer }] of timers) {
         clearTimeout(timer);
         timers.delete(key);
-        void enqueueScan(key);
+        enqueueScan(key);
       }
       return chain;
     },
 
     dispose() {
-      for (const timer of timers.values()) clearTimeout(timer);
+      for (const { timer } of timers.values()) clearTimeout(timer);
       timers.clear();
+      queued.clear();
     },
   };
 }

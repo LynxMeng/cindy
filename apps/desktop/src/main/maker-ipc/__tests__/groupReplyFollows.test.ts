@@ -61,11 +61,25 @@ function harness(options: {
     current: () => true,
     now: () => clock,
   });
+  const tick = async (ms: number) => {
+    clock += ms;
+    await vi.advanceTimersByTimeAsync(ms);
+  };
+  const blockNextRead = () => {
+    const blocked = Promise.withResolvers<void>();
+    const read = reads.getMockImplementation()!;
+    reads.mockImplementationOnce(async input => {
+      const snapshot = await read(input);
+      await blocked.promise;
+      return snapshot;
+    });
+    return blocked.resolve;
+  };
   const start = () => follows.follow({
     sessionId: 'task-1', groupId: GROUP, groupName: 'xd-payroll', questionMessageId: QUESTION, askerActorId: ASKER, seq: '10',
   });
   return {
-    follows, start, reads, deliveries, groupMessages,
+    follows, start, reads, deliveries, groupMessages, tick, blockNextRead,
     records: () => stored,
     advance: (ms: number) => { clock += ms; },
   };
@@ -117,6 +131,94 @@ describe('group reply follow-ups', () => {
     h.follows.notifyGroup(GROUP, [null]);
     await h.follows.flush();
     expect(h.reads).toHaveBeenCalled();
+  });
+
+  it('delivers during sustained replies without polling or spending a wake-up per message', async () => {
+    const h = harness();
+    h.start();
+    await h.follows.flush();
+    h.reads.mockClear();
+
+    for (let index = 0; index < 60; index += 1) {
+      h.groupMessages.push(message(`r${index}`, 11 + index));
+      h.follows.notifyGroup(GROUP, [{ threadRootId: QUESTION, quotedMessageId: null }]);
+      await h.tick(1_000);
+    }
+    expect(h.deliveries.map(d => d.messageId)).toEqual(['r14', 'r29', 'r44', 'r59']);
+    expect(h.deliveries[0]!.message).toContain('Colleague: reply r0');
+    expect(h.records()[0]).toMatchObject({ threadSeq: '70', deliveries: 4 });
+    expect(h.reads).toHaveBeenCalledTimes(8);
+
+    await h.tick(60_000);
+    expect(h.reads).toHaveBeenCalledTimes(8);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waits for a 1.5 second pause after the last signal in a short burst', async () => {
+    const h = harness();
+    h.start();
+    await h.follows.flush();
+    h.reads.mockClear();
+    h.groupMessages.push(message('first', 11));
+    h.follows.notifyGroup(GROUP, [{ threadRootId: QUESTION, quotedMessageId: null }]);
+    await h.tick(1_000);
+    h.groupMessages.push(message('second', 12, { thread_root_id: null, quote: { message_id: QUESTION } }));
+    h.follows.notifyGroup(GROUP, [{ threadRootId: null, quotedMessageId: QUESTION }]);
+    await h.tick(1_499);
+    expect(h.reads).not.toHaveBeenCalled();
+    await h.tick(1);
+    expect(h.reads).toHaveBeenCalledTimes(2);
+    expect(h.deliveries).toHaveLength(1);
+    expect(h.deliveries[0]!.message).toContain('Colleague: reply first');
+    expect(h.deliveries[0]!.message).toContain('Colleague: reply second');
+  });
+
+  it('coalesces waiting scans while a previous read is still in flight', async () => {
+    const h = harness();
+    const release = h.blockNextRead();
+    h.start();
+    await h.tick(1_500);
+    expect(h.reads).toHaveBeenCalledTimes(2);
+
+    for (let index = 0; index < 3; index += 1) {
+      h.groupMessages.push(message(`late${index}`, 11 + index));
+      h.follows.notifyGroup(GROUP);
+      await h.tick(1_500);
+    }
+    expect(h.reads).toHaveBeenCalledTimes(2);
+    release();
+    await h.follows.flush();
+    expect(h.reads).toHaveBeenCalledTimes(4);
+    expect(h.deliveries.map(d => d.messageId)).toEqual(['late2']);
+  });
+
+  it('keeps a new signal if the queued scan must first retry a pending delivery', async () => {
+    let attempts = 0;
+    const h = harness({ deliver: () => ++attempts === 1 ? 'retry' : 'delivered' });
+    const release = h.blockNextRead();
+    h.start();
+    h.groupMessages.push(message('first', 11));
+    await h.tick(1_500);
+    h.follows.notifyGroup(GROUP);
+    await h.tick(1_500);
+    h.groupMessages.push(message('later', 12));
+    h.follows.notifyGroup(GROUP);
+    release();
+    await h.follows.flush();
+    await h.follows.flush();
+    expect(h.deliveries.map(d => d.messageId)).toEqual(['first', 'first', 'later']);
+    expect(h.deliveries[1]!.clientId).toBe(h.deliveries[0]!.clientId);
+    expect(h.records()[0]!.deliveries).toBe(2);
+  });
+
+  it('cancels the pending batch when disposed', async () => {
+    const h = harness();
+    h.start();
+    h.follows.notifyGroup(GROUP);
+    h.follows.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+    await h.follows.flush();
+    expect(h.reads).not.toHaveBeenCalled();
   });
 
   it('accepts a main timeline reply that quotes the question', async () => {
