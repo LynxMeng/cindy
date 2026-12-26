@@ -1,9 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { TFunction } from 'i18next';
 import {
   BOT_GROUP_SLOWMODE_PRESET_SECONDS,
   computeBotGroupSlowmodeCooldownMs,
   normalizeBotGroupSlowmodeSeconds,
+  reconcileBotGroupSlowmodeInterval,
+  type BotGroupSlowmodeBucket,
   type BotGroupSlowmodeScope,
 } from '@cindy/maker-shared/botGroupChat';
 import {
@@ -11,13 +13,7 @@ import {
   subscribeMobileAuthOwner,
 } from '@/auth/authOwnerGeneration';
 
-interface SlowmodeBucket {
-  lastSentAt?: number;
-  serverRetryAt?: number;
-  knownIntervalSeconds?: number;
-}
-
-const buckets = new Map<string, SlowmodeBucket>();
+const buckets = new Map<string, BotGroupSlowmodeBucket>();
 const listeners = new Set<() => void>();
 let version = 0;
 
@@ -63,7 +59,8 @@ export function recordMobileBotGroupSlowmodeLimit(
   if (owner.switching) return;
   const key = keyOf(owner.accountKey, groupId, scope);
   const current = buckets.get(key) ?? {};
-  buckets.set(key, { ...current, serverRetryAt: Math.max(current.serverRetryAt ?? 0, retryAt) });
+  if (current.serverRetryAt !== undefined && current.serverRetryAt >= retryAt) return;
+  buckets.set(key, { lastSentAt: current.lastSentAt, serverRetryAt: retryAt });
   notify();
 }
 
@@ -101,27 +98,20 @@ export function useMobileBotGroupSlowmodeCooldown(input: {
   const interval = normalizeBotGroupSlowmodeSeconds(input.intervalSeconds);
   const [now, setNow] = useState(() => Date.now());
 
+  const key = keyOf(accountKey, input.groupId, input.scope);
+  const bucket = buckets.get(key);
+  const previous = useRef({ key, interval });
   useEffect(() => {
-    const key = keyOf(accountKey, input.groupId, input.scope);
+    const previousInterval = previous.current.key === key ? previous.current.interval : undefined;
+    previous.current = { key, interval };
     const current = buckets.get(key);
     if (!current) return;
-    if (interval <= 0) {
-      if (current.serverRetryAt !== undefined) {
-        buckets.set(key, { ...current, serverRetryAt: undefined, knownIntervalSeconds: 0 });
-        notify();
-      }
-      return;
-    }
-    if (current.knownIntervalSeconds !== undefined && interval < current.knownIntervalSeconds && current.serverRetryAt !== undefined) {
-      const capped = Math.min(current.serverRetryAt, Date.now() + interval * 1_000);
-      buckets.set(key, { ...current, serverRetryAt: capped, knownIntervalSeconds: interval });
-      notify();
-    } else if (current.knownIntervalSeconds !== interval) {
-      buckets.set(key, { ...current, knownIntervalSeconds: interval });
-    }
-  }, [accountKey, input.groupId, input.scope, interval]);
+    const next = reconcileBotGroupSlowmodeInterval(current, interval, previousInterval);
+    if (next === current) return;
+    buckets.set(key, next);
+    if (next.serverRetryAt !== current.serverRetryAt) notify();
+  }, [key, interval, bucket]);
 
-  const bucket = buckets.get(keyOf(accountKey, input.groupId, input.scope));
   const lastSentAt = Math.max(
     bucket?.lastSentAt ?? 0,
     typeof input.selfLastSentAt === 'number' && Number.isFinite(input.selfLastSentAt) ? input.selfLastSentAt : 0,

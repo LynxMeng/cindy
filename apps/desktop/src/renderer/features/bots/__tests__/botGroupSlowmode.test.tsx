@@ -1,0 +1,60 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook } from '@testing-library/react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  clearBotGroupSlowmodeCooldown,
+  recordBotGroupSlowmodeLimit,
+  useBotGroupSlowmodeCooldown,
+} from '../botGroupSlowmode';
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-12-25T12:00:00Z'));
+});
+
+afterEach(() => {
+  cleanup();
+  clearBotGroupSlowmodeCooldown();
+  vi.useRealTimers();
+});
+
+it.each(['message', 'topic_post'] as const)('shortens the first %s limit without restarting elapsed time', scope => {
+  const page = renderHook((intervalSeconds: number) => useBotGroupSlowmodeCooldown({
+    groupId: 'g', scope, intervalSeconds,
+  }), { initialProps: 3600 });
+  expect(page.result.current.active).toBe(false);
+  act(() => recordBotGroupSlowmodeLimit('g', scope, Date.now() + 3_600_000));
+  expect(page.result.current.remainingSeconds).toBe(3600);
+
+  act(() => { vi.advanceTimersByTime(4_000); });
+  page.rerender(10);
+  expect(page.result.current.remainingSeconds).toBe(6);
+  act(() => { vi.advanceTimersByTime(6_000); });
+  expect(page.result.current.active).toBe(false);
+});
+
+it('honors a fresh server deadline and clears it when slowmode is disabled', () => {
+  const page = renderHook((intervalSeconds: number) => useBotGroupSlowmodeCooldown({
+    groupId: 'g', scope: 'message', intervalSeconds,
+  }), { initialProps: 3600 });
+  act(() => recordBotGroupSlowmodeLimit('g', 'message', Date.now() + 3_600_000));
+  page.rerender(10);
+  expect(page.result.current.remainingSeconds).toBe(10);
+  act(() => recordBotGroupSlowmodeLimit('g', 'message', Date.now() + 15_000));
+  expect(page.result.current.remainingSeconds).toBe(15);
+  page.rerender(0);
+  expect(page.result.current.active).toBe(false);
+  page.rerender(10);
+  expect(page.result.current.active).toBe(false);
+});
+
+it('uses the mounted interval when the first rejection and settings change arrive together', () => {
+  const page = renderHook((intervalSeconds: number) => useBotGroupSlowmodeCooldown({
+    groupId: 'g', scope: 'message', intervalSeconds,
+  }), { initialProps: 60 });
+  act(() => {
+    recordBotGroupSlowmodeLimit('g', 'message', Date.now() + 40_000);
+    page.rerender(10);
+  });
+  expect(page.result.current.active).toBe(false);
+});

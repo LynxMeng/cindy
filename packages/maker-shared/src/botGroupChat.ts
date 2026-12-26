@@ -1914,6 +1914,30 @@ export function activeBotGroupSlowmodeSeconds(input: {
     : normalizeBotGroupSlowmodeSeconds(input.slowmodeSeconds);
 }
 
+export interface BotGroupSlowmodeBucket {
+  lastSentAt?: number;
+  serverRetryAt?: number;
+  knownIntervalSeconds?: number;
+}
+
+export function reconcileBotGroupSlowmodeInterval(
+  bucket: BotGroupSlowmodeBucket,
+  intervalSeconds: number,
+  previousIntervalSeconds?: number,
+  now = Date.now(),
+): BotGroupSlowmodeBucket {
+  if (bucket.serverRetryAt === undefined) return bucket;
+  const interval = normalizeBotGroupSlowmodeSeconds(intervalSeconds);
+  if (!interval) return { lastSentAt: bucket.lastSentAt };
+  const previous = bucket.knownIntervalSeconds ?? previousIntervalSeconds;
+  if (previous && interval < previous) {
+    const startedAt = Math.min(now, bucket.serverRetryAt - previous * 1_000);
+    return { ...bucket, serverRetryAt: startedAt + interval * 1_000, knownIntervalSeconds: interval };
+  }
+  if (bucket.knownIntervalSeconds !== undefined) return bucket;
+  return { ...bucket, knownIntervalSeconds: previous || interval };
+}
+
 export function computeBotGroupSlowmodeCooldownMs(input: {
   intervalSeconds: number;
   lastSentAt?: number | null;
